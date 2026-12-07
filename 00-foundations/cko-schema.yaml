@@ -1,0 +1,124 @@
+# Canonical Knowledge Object (CKO) — reference schema
+#
+# Explained in: canonical-knowledge-object.md
+# Types: string, int, float, bool, timestamp (ISO-8601, UTC), list<T>, map<K,V>
+# "filter" = must be indexed as a filterable field in the search index.
+# "required" fields must be present, or ingestion rejects the object.
+
+cko:
+  # --- Identity ---------------------------------------------------------------
+  cko_id: string              # required. sha256(tenant_id + source.system + source.source_id). Deterministic.
+  tenant_id: string           # required, filter. Hard filter on every query.
+  version: int                # required. Increments when content_hash or meta_hash changes.
+
+  # --- Source -----------------------------------------------------------------
+  source:
+    system: string            # required, filter. e.g. sharepoint, file-share, s3, confluence. Later, SaaS: salesforce, workday
+    object_type: string       # required, filter. e.g. policy_document, price_list, report, faq. Later, records: opportunity, worker
+    source_id: string         # required. ID in the source system.
+    url: string               # Deep link for citations. Must respect source permissions.
+    parent_source_id: string  # e.g. the email an attachment came from, or the file an embedded file came from.
+
+  # --- Ownership --------------------------------------------------------------
+  collection_id: string       # required, filter. Registered collection (see data-ownership-and-isolation.md). Unregistered = rejected.
+  owner_department: string    # required, filter. Copied from the ownership catalog.
+
+  # --- Security ---------------------------------------------------------------
+  acl:                        # required. Synced from the source. Never default to public.
+    allow: list<string>       # filter. Principals: "user:<id>", "group:<id>", "role:<id>"
+    deny: list<string>        # filter. Deny overrides allow.
+  sensitivity: string         # filter. public | internal | confidential | restricted
+
+  # --- Content ----------------------------------------------------------------
+  title: string               # required.
+  body_md: string             # required. Normalized Markdown; headings preserved.
+  language: string            # filter. BCP-47, e.g. en, vi.
+  fields: map<string, any>    # Typed business fields. Index only the few used as filters.
+  fields_provenance: map<string, string>  # Per field: source | rule | model:<confidence>. Only source/rule fields may be hard filters.
+  entities: list<string>      # Normalized entity IDs/names (people, customers, products).
+  summary: string             # Optional 1–2 sentence summary, used in contextual chunk headers.
+
+  # --- Time -------------------------------------------------------------------
+  effective_from: timestamp   # filter. When the content becomes true. null = always.
+  valid_until: timestamp      # filter. When it stops being true. null = no expiry.
+  last_modified: timestamp    # required. Last change in the source.
+  last_verified_at: timestamp # required. Last time a refresh confirmed our copy matches the source.
+  review_after: timestamp     # Content review date (content staleness, not sync staleness).
+  superseded_by: string       # cko_id of the newer version of this document, if any.
+
+  # --- Lifecycle --------------------------------------------------------------
+  deleted: bool               # required, filter. Tombstone flag. Hard filter: deleted = false.
+  deleted_at: timestamp
+  content_hash: string        # required. sha256 of normalized body_md + content fields. Drives re-embedding.
+  meta_hash: string           # required. sha256 of acl + filterable fields. Drives metadata-only updates.
+
+  # --- Provenance -------------------------------------------------------------
+  parse:
+    parser: string            # required. e.g. docling, ocr-engine, record-normalizer:salesforce.opportunity
+    parser_version: string    # required.
+    confidence: float         # required. 0.0–1.0. See 01-ingestion/parse-confidence.md
+    conversion_chain: list<string>  # e.g. ["doc", "docx"]. Empty if no conversion.
+    low_confidence_pages: list<int> # Pages excluded from indexing.
+    manifest: map<string, any>      # Parts found in the file (sheets, tables, charts, images, embedded files, hidden content)
+                                    # and what happened to each: extracted, child item, or skipped by policy.
+                                    # See 01-ingestion/embedded-and-hidden-content.md
+    pending_changes: bool           # DOCX with unresolved tracked changes. Indexed text = last agreed version.
+    extraction:                     # Only when LLM-assisted extraction ran. See 01-ingestion/llm-assisted-extraction.md
+      model: string                 # e.g. a frontier multimodal model, or a self-hosted one when external_llm_allowed = false.
+      prompt_version: string        # Version of the transcription prompt.
+      parts: list<string>           # Pages, sheets or figure_ids sent to the model.
+      raw_output_uri: string        # The model's output before review, kept for audit and comparison.
+
+  # --- Review -----------------------------------------------------------------
+  review:                     # required. See 01-ingestion/review-and-publish.md
+    status: string            # required. pending | approved | rejected
+    depth: string             # full | highlights | diff | quick | batch_sample
+    reviewed_by: string       # Principal who approved or rejected, e.g. "user:<id>".
+    reviewed_at: timestamp
+    published_version: int    # Version currently in the live index. Rebuilds use this, never an unreviewed version.
+    corrections: list<map<string, any>>  # Reviewer edits and exclusions, keyed by part content hash, carried forward.
+  raw_blob_uri: string        # Original bytes in the write-once raw layer, kept for re-parsing.
+  raw_sha256: string          # required. Checksum of the original bytes. Lineage: chunk -> cko_id@version -> raw blob.
+
+chunk:
+  chunk_id: string            # required. sha256(cko_id + chunk_strategy_version + position). Deterministic.
+  cko_id: string              # required, filter.
+  cko_version: int            # required.
+  parent_chunk_id: string     # For parent-child retrieval: the larger section this chunk belongs to.
+  position:
+    order: int                # Order within the CKO.
+    page: int                 # For citations.
+    section_path: list<string># e.g. ["Annual Leave Policy", "1. Eligibility"]
+    sheet: string             # Spreadsheets: sheet name.
+    cell_range: string        # Spreadsheets: e.g. "B3:F6".
+    slide: int                # Presentations.
+    figure_id: string         # Charts, diagrams, images: stable ID within the CKO.
+  content_type: string        # filter. text | table | table_profile | figure | slide | record_card
+  header: string              # Contextual header prepended before embedding: title + section path (+ summary).
+  text: string                # required. The chunk content shown to the LLM and in citations.
+  derived_by: string          # required. source | ocr | model:<name>@<version>. How the text was obtained.
+  approximate: bool           # true when numbers were estimated from pixels (e.g., read off a chart image by a model).
+  verified_by: string         # Reviewer who checked or corrected this chunk against the original. Checked values count as exact.
+  token_count: int
+  content_hash: string        # required. sha256(header + text). Unchanged hash = no re-embedding.
+
+  # Inherited from the CKO (denormalized so filters need no join):
+  tenant_id: string           # filter
+  collection_id: string       # filter
+  owner_department: string    # filter
+  acl: {allow: list<string>, deny: list<string>}  # filter
+  sensitivity: string         # filter
+  object_type: string         # filter
+  source_system: string       # filter
+  language: string            # filter
+  effective_from: timestamp   # filter
+  valid_until: timestamp      # filter
+  deleted: bool               # filter
+  parse_confidence: float     # Used as a demotion signal at serving time.
+
+  # Index-side:
+  embedding:
+    model: string             # required. e.g. text-embedding-xyz
+    model_version: string     # required.
+    vector: list<float>       # Dense vector (or quantized form).
+  index_version: string       # required. e.g. kb_v7. Changes on re-index (see 04-knowledge-refresh/reindexing-and-migrations.md).
